@@ -1941,6 +1941,437 @@ class PolicyTest(absltest.TestCase):
     ]
     self.assertListEqual(expected_target_resources, terms[0].target_resources)
 
+  def _PairNaming(self, networks):
+    """Configure the naming mock with a map of network token to addresses."""
+
+    def get_net_addr(token):
+      if token not in networks:
+        raise naming.UndefinedAddressError('UNDEFINED: %s' % token)
+      return networks[token]
+
+    self.naming.GetNetAddr.side_effect = get_net_addr
+    self.naming.GetServiceByProto.return_value = ['443']
+    return self.naming
+
+  PAIR_HEADER_IPTABLES = """
+header {
+  target:: iptables INPUT DROP
+}
+"""
+  PAIR_HEADER_IPTABLES_V6 = """
+header {
+  target:: iptables INPUT DROP inet6
+}
+"""
+  PAIR_HEADER_NFTABLES = """
+header {
+  target:: nftables inet INPUT
+}
+"""
+  PAIR_HEADER_NFTABLES_MIXED = """
+header {
+  target:: nftables mixed INPUT
+}
+"""
+  PAIR_HEADER_JUNIPER = """
+header {
+  target:: juniper test-filter
+}
+"""
+
+  def _PairNetworks(self):
+    return {
+        'OFFICE': [
+            nacaddr.IPv4('10.1.0.0/24'),
+            nacaddr.IPv6('2001:db8:1::/48'),
+        ],
+        'BUILD': [
+            nacaddr.IPv4('10.2.0.0/24'),
+            nacaddr.IPv6('2001:db8:2::/48'),
+        ],
+        'PROXY': [
+            nacaddr.IPv4('192.0.2.10/32'),
+            nacaddr.IPv6('2001:db8:10::10/128'),
+        ],
+        'REGISTRY': [
+            nacaddr.IPv4('198.51.100.20/32'),
+            nacaddr.IPv6('2001:db8:20::20/128'),
+        ],
+        'BIGSRC': [nacaddr.IPv4('10.0.0.0/8')],
+        'BIGDST': [nacaddr.IPv4('192.0.2.0/24')],
+        'V4ONLY': [nacaddr.IPv4('203.0.113.0/24')],
+    }
+
+  def testAddressPairParsing(self):
+    self._PairNaming(self._PairNetworks())
+    pol = policy.ParsePolicy(
+        self.PAIR_HEADER_IPTABLES + """
+term paired {
+  comment:: "office to proxy, build to registry"
+  address-pair:: OFFICE PROXY
+  address-pair:: BUILD REGISTRY
+  protocol:: tcp
+  source-port:: HTTPS
+  destination-port:: HTTPS
+  logging:: true
+  action:: accept
+}
+""", self.naming)
+    term = pol.filters[0][1][0]
+    self.assertEqual(2, len(term.address_pairs))
+    first, second = term.address_pairs
+    self.assertEqual(('OFFICE', 'PROXY'),
+                     (first.source_token, first.destination_token))
+    self.assertEqual(('BUILD', 'REGISTRY'),
+                     (second.source_token, second.destination_token))
+    v4_source, v4_destination = first.AddressesOfVersion(4)
+    self.assertEqual([nacaddr.IPv4('10.1.0.0/24')], v4_source)
+    self.assertEqual([nacaddr.IPv4('192.0.2.10/32')], v4_destination)
+    v6_source, v6_destination = first.AddressesOfVersion(6)
+    self.assertEqual([nacaddr.IPv6('2001:db8:1::/48')], v6_source)
+    self.assertEqual([nacaddr.IPv6('2001:db8:10::10/128')], v6_destination)
+    # term string rendering must include the pair lines without error.
+    self.assertIn('address_pairs', str(term))
+
+  def testAddressPairDenyAction(self):
+    self._PairNaming(self._PairNetworks())
+    pol = policy.ParsePolicy(
+        self.PAIR_HEADER_NFTABLES + """
+term paired {
+  address-pair:: OFFICE PROXY
+  action:: deny
+}
+""", self.naming)
+    self.assertIn('deny', pol.filters[0][1][0].action)
+
+  def testAddressPairTermEquality(self):
+    self._PairNaming(self._PairNetworks())
+    text = self.PAIR_HEADER_IPTABLES + """
+term paired {
+  address-pair:: OFFICE PROXY
+  address-pair:: BUILD REGISTRY
+  protocol:: tcp
+  action:: accept
+}
+"""
+    first = policy.ParsePolicy(text, self.naming).filters[0][1][0]
+    second = policy.ParsePolicy(text, self.naming).filters[0][1][0]
+    self.assertEqual(first, second)
+    changed = policy.ParsePolicy(
+        self.PAIR_HEADER_IPTABLES + """
+term paired {
+  address-pair:: OFFICE PROXY
+  protocol:: tcp
+  action:: accept
+}
+""", self.naming).filters[0][1][0]
+    self.assertNotEqual(first, changed)
+
+  def testAddressPairWrongColumnCount(self):
+    self._PairNaming(self._PairNetworks())
+    for line in ('address-pair:: OFFICE',
+                 'address-pair:: OFFICE PROXY BUILD'):
+      self.assertRaises(
+          policy.ParseError,
+          policy.ParsePolicy,
+          self.PAIR_HEADER_IPTABLES + """
+term paired {
+  %s
+  action:: accept
+}
+""" % line,
+          self.naming)
+
+  def testAddressPairUndefinedName(self):
+    self._PairNaming(self._PairNetworks())
+    self.assertRaises(
+        policy.ParseError,
+        policy.ParsePolicy,
+        self.PAIR_HEADER_IPTABLES + """
+term paired {
+  address-pair:: UNDEFINED PROXY
+  action:: accept
+}
+""",
+        self.naming)
+
+  def testAddressPairUnsupportedTarget(self):
+    self._PairNaming(self._PairNetworks())
+    for header in (self.PAIR_HEADER_JUNIPER,
+                   self.PAIR_HEADER_NFTABLES_MIXED):
+      self.assertRaises(
+          policy.ParseError,
+          policy.ParsePolicy,
+          header + """
+term paired {
+  address-pair:: OFFICE PROXY
+  action:: accept
+}
+""",
+          self.naming)
+
+  def testAddressPairMixedTargets(self):
+    self._PairNaming(self._PairNetworks())
+    self.assertRaises(
+        policy.ParseError,
+        policy.ParsePolicy,
+        """
+header {
+  target:: iptables INPUT DROP
+  target:: juniper test-filter
+}
+term paired {
+  address-pair:: OFFICE PROXY
+  action:: accept
+}
+""",
+        self.naming)
+
+  def testAddressPairRejectsOtherNetfilterTargets(self):
+    self._PairNaming(self._PairNetworks())
+    for platform in ('speedway', 'ipset'):
+      self.assertRaises(
+          policy.ParseError,
+          policy.ParsePolicy,
+          """
+header {
+  target:: %s INPUT
+}
+term paired {
+  address-pair:: OFFICE PROXY
+  action:: accept
+}
+""" % platform,
+          self.naming)
+
+  def testAddressPairUnsupportedField(self):
+    self._PairNaming(self._PairNetworks())
+    for field in ('source-address:: BUILD',
+                  'option:: established',
+                  'counter:: hits',
+                  'source-exclude:: BUILD',
+                  'interface:: eth0'):
+      self.assertRaises(
+          policy.ParseError,
+          policy.ParsePolicy,
+          self.PAIR_HEADER_IPTABLES + """
+term paired {
+  address-pair:: OFFICE PROXY
+  %s
+  action:: accept
+}
+""" % field,
+          self.naming)
+
+  def testAddressPairInvalidAction(self):
+    self._PairNaming(self._PairNetworks())
+    for action in ('reject', 'next', 'reject-with-tcp-rst'):
+      self.assertRaises(
+          policy.ParseError,
+          policy.ParsePolicy,
+          self.PAIR_HEADER_IPTABLES + """
+term paired {
+  address-pair:: OFFICE PROXY
+  action:: %s
+}
+""" % action,
+          self.naming)
+
+  def testTargetAddressFamilies(self):
+    self._PairNaming(self._PairNetworks())
+    iptables_pol = policy.ParsePolicy(
+        self.PAIR_HEADER_IPTABLES + """
+term paired {
+  address-pair:: OFFICE PROXY
+  action:: accept
+}
+""", self.naming)
+    self.assertEqual(
+        (4,), policy.FilterAddressFamilies(iptables_pol.filters[0][0]))
+    iptables_v6_pol = policy.ParsePolicy(
+        self.PAIR_HEADER_IPTABLES_V6 + """
+term paired {
+  address-pair:: OFFICE PROXY
+  action:: accept
+}
+""", self.naming)
+    self.assertEqual(
+        (6,), policy.FilterAddressFamilies(iptables_v6_pol.filters[0][0]))
+    nftables_pol = policy.ParsePolicy(
+        self.PAIR_HEADER_NFTABLES + """
+term paired {
+  address-pair:: OFFICE PROXY
+  action:: accept
+}
+""", self.naming)
+    self.assertEqual(
+        (4,), policy.FilterAddressFamilies(nftables_pol.filters[0][0]))
+
+  def testAddressPairShadingIdentical(self):
+    self._PairNaming(self._PairNetworks())
+    self.assertRaises(
+        policy.ShadingError,
+        policy.ParsePolicy,
+        self.PAIR_HEADER_IPTABLES + """
+term first {
+  address-pair:: OFFICE PROXY
+  action:: accept
+}
+term second {
+  address-pair:: OFFICE PROXY
+  action:: accept
+}
+""",
+        self.naming,
+        shade_check=True)
+
+  def testAddressPairShadingCoveringPair(self):
+    self._PairNaming(self._PairNetworks())
+    self.assertRaises(
+        policy.ShadingError,
+        policy.ParsePolicy,
+        self.PAIR_HEADER_IPTABLES + """
+term first {
+  address-pair:: BIGSRC BIGDST
+  action:: deny
+}
+term second {
+  address-pair:: OFFICE PROXY
+  action:: accept
+}
+""",
+        self.naming,
+        shade_check=True)
+
+  def testAddressPairNotShadedDifferentLine(self):
+    self._PairNaming(self._PairNetworks())
+    pol = policy.ParsePolicy(
+        self.PAIR_HEADER_IPTABLES + """
+term first {
+  address-pair:: OFFICE PROXY
+  action:: accept
+}
+term second {
+  address-pair:: BUILD REGISTRY
+  action:: accept
+}
+""",
+        self.naming,
+        shade_check=True)
+    self.assertEqual(2, len(pol.filters[0][1]))
+
+  def testAddressPairNotShadedPartialCoverage(self):
+    self._PairNaming(self._PairNetworks())
+    pol = policy.ParsePolicy(
+        self.PAIR_HEADER_IPTABLES + """
+term first {
+  address-pair:: BIGSRC BIGDST
+  action:: deny
+}
+term second {
+  address-pair:: OFFICE PROXY
+  address-pair:: BUILD REGISTRY
+  action:: accept
+}
+""",
+        self.naming,
+        shade_check=True)
+    self.assertEqual(2, len(pol.filters[0][1]))
+
+  def testAddressPairShadedByNormalTerm(self):
+    self._PairNaming(self._PairNetworks())
+    self.assertRaises(
+        policy.ShadingError,
+        policy.ParsePolicy,
+        self.PAIR_HEADER_IPTABLES + """
+term first {
+  source-address:: BIGSRC
+  destination-address:: BIGDST
+  action:: deny
+}
+term second {
+  address-pair:: OFFICE PROXY
+  action:: accept
+}
+""",
+        self.naming,
+        shade_check=True)
+
+  def testAddressPairShadesNormalTerm(self):
+    self._PairNaming(self._PairNetworks())
+    self.assertRaises(
+        policy.ShadingError,
+        policy.ParsePolicy,
+        self.PAIR_HEADER_IPTABLES + """
+term first {
+  address-pair:: OFFICE PROXY
+  action:: deny
+}
+term second {
+  source-address:: OFFICE
+  destination-address:: PROXY
+  action:: accept
+}
+""",
+        self.naming,
+        shade_check=True)
+
+  def testAddressPairNotShadedOnProtocolMismatch(self):
+    self._PairNaming(self._PairNetworks())
+    pol = policy.ParsePolicy(
+        self.PAIR_HEADER_IPTABLES + """
+term first {
+  address-pair:: OFFICE PROXY
+  protocol:: tcp
+  action:: deny
+}
+term second {
+  address-pair:: OFFICE PROXY
+  protocol:: udp
+  action:: accept
+}
+""",
+        self.naming,
+        shade_check=True)
+    self.assertEqual(2, len(pol.filters[0][1]))
+
+  def testAddressPairShadingSkipsUnmatchableFamily(self):
+    self._PairNaming(self._PairNetworks())
+    # The v4-only pair cannot match on an inet6 target, so a broad preceding
+    # deny term must not be reported as shading it.
+    pol = policy.ParsePolicy(
+        self.PAIR_HEADER_IPTABLES_V6 + """
+term first {
+  action:: deny
+}
+term second {
+  address-pair:: BIGSRC V4ONLY
+  action:: accept
+}
+""",
+        self.naming,
+        shade_check=True)
+    self.assertEqual(2, len(pol.filters[0][1]))
+
+  def testAddressPairNotShadedAcrossFamilies(self):
+    self._PairNaming(self._PairNetworks())
+    # A preceding pair term with no IPv6 networks cannot cover a later term
+    # which does match on an inet6 target.
+    pol = policy.ParsePolicy(
+        self.PAIR_HEADER_IPTABLES_V6 + """
+term first {
+  address-pair:: BIGSRC V4ONLY
+  action:: deny
+}
+term second {
+  address-pair:: OFFICE PROXY
+  action:: accept
+}
+""",
+        self.naming,
+        shade_check=True)
+    self.assertEqual(2, len(pol.filters[0][1]))
+
 
 if __name__ == '__main__':
   absltest.main()

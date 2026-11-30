@@ -137,6 +137,75 @@ class MixedPortandNonPortProtos(Error):
   """Error when protocols that use ports are mixed with protocols that don't."""
 
 
+# Address-pair terms are only meaningful for the single address family
+# iptables/nftables targets.  See Term.SanityCheck() and _CheckAddressPairs().
+ADDRESS_PAIR_PLATFORMS = frozenset(('iptables', 'nftables'))
+# Only these term directives may appear alongside address-pair lines.
+ADDRESS_PAIR_ALLOWED_FIELDS = frozenset((
+    'name', 'action', 'address_pairs', 'comment', 'protocol',
+    'source_port', 'destination_port', 'logging', 'translated', 'flattened',
+    'flattened_addr', 'flattened_saddr', 'flattened_daddr',
+))
+ADDRESS_PAIR_ACTIONS = frozenset(('accept', 'deny'))
+
+
+class AddressPair:
+  """A single source/destination address-pair line.
+
+  A packet matches an address-pair line only when its source address matches
+  one of the source networks and its destination address matches one of the
+  destination networks of the same line.
+
+  Attributes:
+    source_token: naming token used for the source side.
+    destination_token: naming token used for the destination side.
+    source_address: list of resolved nacaddr networks for the source side.
+    destination_address: list of resolved nacaddr networks for the destination
+      side.
+  """
+
+  def __init__(self, source_token, destination_token, source_address,
+               destination_address):
+    self.source_token = source_token
+    self.destination_token = destination_token
+    self.source_address = source_address
+    self.destination_address = destination_address
+
+  def AddressesOfVersion(self, version):
+    """Return the (source, destination) address lists of one address family.
+
+    Args:
+      version: 4 for IPv4 or 6 for IPv6.
+
+    Returns:
+      tuple of (source addresses, destination addresses) of the requested
+      family.  Either list may be empty when the pair does not contain any
+      networks of that family, in which case the line must be skipped for the
+      family in question.
+    """
+    source = [x for x in self.source_address if x.version == version]
+    destination = [x for x in self.destination_address if x.version == version]
+    return source, destination
+
+  def __str__(self):
+    return 'address-pair: %s -> %s' % (self.source_token,
+                                       self.destination_token)
+
+  def __repr__(self):
+    return self.__str__()
+
+  def __eq__(self, other):
+    if not isinstance(other, AddressPair):
+      return False
+    return (self.source_token == other.source_token and
+            self.destination_token == other.destination_token and
+            self.source_address == other.source_address and
+            self.destination_address == other.destination_address)
+
+  def __ne__(self, other):
+    return not self.__eq__(other)
+
+
 def _DEFINITIONS():
   if DEFINITIONS is None:
     raise ValueError('definitions object not defined.')
@@ -205,9 +274,41 @@ class Policy:
   def AddFilter(self, header, terms):
     """Add another header & filter."""
     self.filters.append((header, terms))
+    self._CheckAddressPairTargets(header, terms)
     self._TranslateTerms(terms)
     if _SHADE_CHECK:
-      self._DetectShading(terms)
+      self._DetectShading(terms, header)
+
+  def _CheckAddressPairTargets(self, header, terms):
+    """Reject address-pair terms on unsupported targets.
+
+    Pairing is only supported on the single address family iptables and
+    nftables targets, so every target of a filter containing an address-pair
+    term must be one of those two platforms configured for a single address
+    family.
+
+    Args:
+      header: Header object for the filter.
+      terms: list of Term objects in the filter.
+
+    Raises:
+      ParseError: if an address-pair term is present but the filter targets
+        do not support pairing.
+    """
+    if not terms or not any(term.address_pairs for term in terms):
+      return
+    for target in header.target:
+      if target.platform not in ADDRESS_PAIR_PLATFORMS:
+        raise ParseError(
+            'address-pair is only supported on %s targets; unsupported '
+            'target %s'
+            % (', '.join(sorted(ADDRESS_PAIR_PLATFORMS)), target.platform)
+        )
+      if not TargetAddressFamilies(target):
+        raise ParseError(
+            'address-pair requires a single address family on target %s'
+            % target.platform
+        )
 
   def _TranslateTerms(self, terms):
     """."""
@@ -270,33 +371,170 @@ class Policy:
     """
     return [x[0] for x in self.filters]
 
-  def _DetectShading(self, terms):
+  def _DetectShading(self, terms, header=None):
     """Finds terms which are shaded (impossible to reach).
 
     Iterate through each term, looking at each prior term. If a prior term
     contains every component of the current term then the current term would
     never be hit and is thus shaded. This can be a mistake.
 
+    Address-pair terms are compared per source/destination pair line and per
+    target address family: a later term is shaded when it can match on at
+    least one target family, and every packet it can match on each target
+    family is already covered by a single earlier terminating term.
+
     Args:
       terms: list of Term objects.
+      header: optional Header object, used to determine the address families
+        rendered by the filter when address-pair terms are involved.
 
     Raises:
       ShadingError: When a term is impossible to reach.
     """
+    families = FilterAddressFamilies(header) if header is not None else (4, 6)
     shading_errors = []
     for index, term in enumerate(terms):
       for prior_index in range(index):
-        # Check each term that came before for shading. Terms with next as an
-        # action do not terminate evaluation, so cannot shade.
-        if (
-            term in terms[prior_index]
-            and 'next' not in terms[prior_index].action
-        ):
+        prior = terms[prior_index]
+        # Terms with next as an action do not terminate evaluation, so cannot
+        # shade.
+        if 'next' in prior.action:
+          continue
+        if term.address_pairs or prior.address_pairs:
+          shaded = self._PairTermShaded(term, prior, families)
+        elif term in prior:
+          shaded = True
+        else:
+          shaded = False
+        if shaded:
           shading_errors.append(
-              '  %s is shaded by %s.' % (term.name, terms[prior_index].name)
+              '  %s is shaded by %s.' % (term.name, prior.name)
           )
     if shading_errors:
       raise ShadingError('\n'.join(shading_errors))
+
+  def _PairTermShaded(self, term, prior, families):
+    """Pair-aware shading comparison of two terms.
+
+    Args:
+      term: the later term which may be shaded.
+      prior: the earlier, potentially shading term.
+      families: tuple of numeric address families rendered by the filter.
+
+    Returns:
+      True when the later term can match on at least one target family and is
+      wholly covered by the earlier term on every family it can match, False
+      otherwise.
+    """
+    matchable_families = []
+    for family in families:
+      if self._PairTermCanMatch(term, family):
+        matchable_families.append(family)
+    if not matchable_families:
+      return False
+    for family in matchable_families:
+      if not self._PairTermCovered(term, prior, family):
+        return False
+    return True
+
+  def _PairTermCanMatch(self, term, family):
+    """Return whether a term can match packets of one address family."""
+    if term.address_pairs:
+      for pair in term.address_pairs:
+        source, destination = pair.AddressesOfVersion(family)
+        if source and destination:
+          return True
+      return False
+    if not (term.source_address or term.destination_address or term.address):
+      # No address restrictions means the term matches all addresses.
+      return True
+    return bool(
+        term.GetAddressOfVersion('source_address', family) or
+        term.GetAddressOfVersion('destination_address', family) or
+        term.GetAddressOfVersion('address', family)
+    )
+
+  def _PairTermCovered(self, term, prior, family):
+    """Return whether prior covers all packets term can match on one family."""
+    # An empty prior protocol list matches all protocols, while a later term
+    # without a protocol restriction can only be covered by an unrestricted
+    # prior term.
+    if not prior.CheckProtocolIsContained(prior.protocol, term.protocol):
+      return False
+    if not prior.CheckPortIsContained(prior.source_port, term.source_port):
+      return False
+    if not prior.CheckPortIsContained(
+        prior.destination_port, term.destination_port
+    ):
+      return False
+    if not prior.CheckPortIsContained(prior.port, term.port):
+      return False
+
+    prior_pairs = self._TermAddressPairs(prior, family)
+    if prior_pairs is None:
+      # The prior term has address restrictions but none in this family, so it
+      # cannot match any packet of the family and cannot provide coverage.
+      return False
+
+    if term.address_pairs:
+      term_pairs = self._TermAddressPairs(term, family)
+      if term_pairs is None:
+        return False
+      for source, destination in term_pairs:
+        if not self._PairLineCovered(source, destination, prior_pairs):
+          return False
+      return True
+
+    # A non-paired later term is only covered when its whole address space is
+    # contained in a single pair line of the paired prior term.
+    term_source = term.GetAddressOfVersion('source_address', family)
+    term_destination = term.GetAddressOfVersion('destination_address', family)
+    if term.GetAddressOfVersion('address', family):
+      term_source = term.GetAddressOfVersion('address', family)
+      term_destination = term.GetAddressOfVersion('address', family)
+    return self._PairLineCovered(
+        term_source, term_destination, prior_pairs
+    )
+
+  def _TermAddressPairs(self, term, family):
+    """Return a term's pair lines for one family.
+
+    Args:
+      term: Term object.
+      family: numeric address family.
+
+    Returns:
+      list of (source addresses, destination addresses) tuples, an empty
+      source/destination list meaning "any address" on that side, or None when
+      the term defines addresses but none of the requested family.
+    """
+    if term.address_pairs:
+      pair_lines = []
+      for pair in term.address_pairs:
+        source, destination = pair.AddressesOfVersion(family)
+        if source and destination:
+          pair_lines.append((source, destination))
+      return pair_lines or None
+    source = term.GetAddressOfVersion('source_address', family)
+    destination = term.GetAddressOfVersion('destination_address', family)
+    if term.GetAddressOfVersion('address', family):
+      source = term.GetAddressOfVersion('address', family)
+      destination = term.GetAddressOfVersion('address', family)
+    if (term.source_address or term.destination_address or term.address):
+      if not (source or destination):
+        return None
+    return [(source, destination)]
+
+  def _PairLineCovered(self, source, destination, prior_pairs):
+    """Return whether one pair line is contained in one of the prior lines."""
+    for prior_source, prior_destination in prior_pairs:
+      source_covered = Term.CheckAddressIsContained(None, prior_source, source)
+      destination_covered = Term.CheckAddressIsContained(
+          None, prior_destination, destination
+      )
+      if source_covered and destination_covered:
+        return True
+    return False
 
   def __eq__(self, obj):
     """Compares for equality against another Policy object.
@@ -452,6 +690,7 @@ class Term:
     self.action = []
     self.address = []
     self.address_exclude = []
+    self.address_pairs = []
     self.restrict_address_family = None
     self.comment = []
     self.counter = None
@@ -779,6 +1018,8 @@ class Term:
       ret_str.append('  address: %s' % sorted(self.address))
     if self.address_exclude:
       ret_str.append('  address_exclude: %s' % sorted(self.address_exclude))
+    if self.address_pairs:
+      ret_str.append('  address_pairs: %s' % self.address_pairs)
     if self.source_address:
       ret_str.append(
           '  source_address: %s' % self._SortAddressesByFamily('source_address')
@@ -944,6 +1185,7 @@ class Term:
         == sorted(other.destination_address)
         and sorted(self.destination_address_exclude)
         == sorted(other.destination_address_exclude)
+        and self.address_pairs == other.address_pairs
     ):
       return False
 
@@ -1278,6 +1520,15 @@ class Term:
         elif x.var_type is VarType.ADDREXCLUDE:
           addr_exclude = _DEFINITIONS().GetNetAddr(x.value)
           self.address_exclude.extend(addr_exclude)
+        # do we have source/destination address pairs?
+        elif x.var_type is VarType.ADDRESS_PAIR:
+          try:
+            source_address = _DEFINITIONS().GetNetAddr(x.value[0])
+            destination_address = _DEFINITIONS().GetNetAddr(x.value[1])
+          except naming.UndefinedAddressError as e:
+            raise ParseError(str(e))
+          self.address_pairs.append(AddressPair(
+              x.value[0], x.value[1], source_address, destination_address))
         # do we have a list of ports?
         elif x.var_type is VarType.PORT:
           self.port.append(x.value)
@@ -1603,6 +1854,35 @@ class Term:
             % (self.name, self.traffic_class)
         )
 
+    if self.address_pairs:
+      self._CheckAddressPairs()
+
+  def _CheckAddressPairs(self):
+    """Validate a term which uses address-pair lines.
+
+    Address-pair terms only carry the directives needed to render paired
+    source/destination matches on the single address family iptables and
+    nftables targets: comments, protocols, source ports, destination ports,
+    logging and an accept/deny action.  Anything else is rejected.
+
+    Raises:
+      ParseError: if the term mixes address-pair lines with unsupported
+        directives or actions.
+    """
+    for field, value in self.__dict__.items():
+      if field in ADDRESS_PAIR_ALLOWED_FIELDS:
+        continue
+      if value:
+        raise ParseError(
+            'term "%s" uses address-pair and may not also use %s'
+            % (self.name, field)
+        )
+    if self.action and str(self.action[0]) not in ADDRESS_PAIR_ACTIONS:
+      raise ParseError(
+          'term "%s" uses address-pair; only %s actions are allowed'
+          % (self.name, ', '.join(sorted(ADDRESS_PAIR_ACTIONS)))
+      )
+
   def AddressCleanup(self, optimize=True, addressbook=False):
     """Do Address and Port collapsing.
 
@@ -1838,6 +2118,7 @@ class VarType:
   DESTINATION_SELF = 77
   SOURCE_SECURE_TAGS = 78
   DESTINATION_SECURE_TAGS = 79
+  ADDRESS_PAIR = 80
 
   def __init__(self, var_type, value):
     self.var_type = var_type
@@ -1992,11 +2273,58 @@ class Target:
     return not self.__eq__(other)
 
 
+# Single address family target options per platform, mapping to the numeric
+# family rendered by the target.  Options outside this map (e.g. the nftables
+# mixed family) do not support address-pair terms.
+_SINGLE_FAMILY_TARGET_OPTIONS = {
+    'iptables': {'inet': (4,), 'inet6': (6,)},
+    'nftables': {'inet': (4,), 'inet6': (6,)},
+}
+
+
+def TargetAddressFamilies(target):
+  """Return the address families rendered by a single-family target.
+
+  Args:
+    target: a Target object.
+
+  Returns:
+    tuple of numeric address families (e.g. (4,)) supported by the target, or
+    an empty tuple when the target is not a single family iptables/nftables
+    target.
+  """
+  family_map = _SINGLE_FAMILY_TARGET_OPTIONS.get(target.platform, {})
+  families = set()
+  for option in target.options:
+    if option in family_map:
+      families.update(family_map[option])
+  # A default iptables target without an explicit family renders IPv4 only.
+  if target.platform == 'iptables' and not families:
+    families.add(4)
+  return tuple(sorted(families))
+
+
+def FilterAddressFamilies(header):
+  """Return the address families rendered by a filter's targets.
+
+  Args:
+    header: a Header object.
+
+  Returns:
+    sorted tuple of numeric address families rendered by the filter targets.
+  """
+  families = set()
+  for target in header.target:
+    families.update(TargetAddressFamilies(target))
+  return tuple(sorted(families))
+
+
 # Lexing/Parsing starts here
 tokens = (
     'ACTION',
     'ADDR',
     'ADDREXCLUDE',
+    'ADDRESS_PAIR',
     'RESTRICT_ADDRESS_FAMILY',
     'COMMENT',
     'COUNTER',
@@ -2100,6 +2428,7 @@ reserved = {
     'action': 'ACTION',
     'address': 'ADDR',
     'address-exclude': 'ADDREXCLUDE',
+    'address-pair': 'ADDRESS_PAIR',
     'restrict-address-family': 'RESTRICT_ADDRESS_FAMILY',
     'comment': 'COMMENT',
     'counter': 'COUNTER',
@@ -2311,6 +2640,7 @@ def p_term_spec(p):
   """term_spec : term_spec action_spec
 
   | term_spec addr_spec
+  | term_spec address_pair_spec
   | term_spec destination_self_spec
   | term_spec restrict_address_family_spec
   | term_spec comment_spec
@@ -2633,6 +2963,11 @@ def p_addr_spec(p):
       p[0].append(VarType(VarType.DADDRESS, addr))
     else:
       p[0].append(VarType(VarType.ADDRESS, addr))
+
+
+def p_address_pair_spec(p):
+  """address_pair_spec : ADDRESS_PAIR ':' ':' STRING STRING"""
+  p[0] = [VarType(VarType.ADDRESS_PAIR, (p[4], p[5]))]
 
 
 def p_port_spec(p):

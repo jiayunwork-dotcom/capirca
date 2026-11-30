@@ -464,6 +464,7 @@ term good-warning-term {
 
 SUPPORTED_TOKENS = {
     'action',
+    'address_pairs',
     'comment',
     'counter',
     'destination_address',
@@ -1285,6 +1286,138 @@ term mixed-icmp {
 
     self.assertNotIn('-m u32 --u32 "0x3&0xff=0x0"', result,
                      'match for hop-by-hop header is missing')
+
+  # Address-pair term tests.
+  PAIR_HEADER = """
+header {
+  target:: iptables INPUT DROP
+}
+"""
+  PAIR_HEADER_V6 = """
+header {
+  target:: iptables INPUT DROP inet6
+}
+"""
+
+  def _PairNetworks(self):
+    return {
+        'OFFICE': [nacaddr.IPv4('10.1.0.0/24'),
+                   nacaddr.IPv6('2001:db8:1::/48')],
+        'BUILD': [nacaddr.IPv4('10.2.0.0/24'),
+                  nacaddr.IPv6('2001:db8:2::/48')],
+        'PROXY': [nacaddr.IPv4('192.0.2.10/32'),
+                  nacaddr.IPv6('2001:db8:10::10/128')],
+        'REGISTRY': [nacaddr.IPv4('198.51.100.20/32'),
+                     nacaddr.IPv6('2001:db8:20::20/128')],
+        'V4ONLY': [nacaddr.IPv4('203.0.113.0/24')],
+    }
+
+  def _PairNaming(self, networks):
+    self.naming.GetNetAddr.side_effect = lambda token: networks[token]
+    self.naming.GetServiceByProto.return_value = ['443']
+
+  def testAddressPairChains(self):
+    self._PairNaming(self._PairNetworks())
+    pol = policy.ParsePolicy(self.PAIR_HEADER + """
+term paired {
+  comment:: "office to proxy, build to registry"
+  address-pair:: OFFICE PROXY
+  address-pair:: BUILD REGISTRY
+  protocol:: tcp
+  destination-port:: HTTPS
+  logging:: true
+  action:: accept
+}
+""", self.naming)
+    result = str(iptables.Iptables(pol, EXP_INFO))
+    # One auxiliary chain per pair line, declared and linked in order.
+    self.assertIn('-N I_paired-p0', result)
+    self.assertIn('-N I_paired-p1', result)
+    self.assertIn('-A I_paired -j I_paired-p0', result)
+    self.assertIn('-A I_paired -j I_paired-p1', result)
+    # Source and destination stay coupled on the same rule line.
+    self.assertIn(
+        '-A I_paired-p0 -p tcp --dport 443 -s 10.1.0.0/24 '
+        '-d 192.0.2.10/32', result)
+    self.assertIn(
+        '-A I_paired-p1 -p tcp --dport 443 -s 10.2.0.0/24 '
+        '-d 198.51.100.20/32', result)
+    # The unapproved cross combination must never appear.
+    self.assertNotIn('-s 10.1.0.0/24 -d 198.51.100.20/32', result)
+    self.assertNotIn('-s 10.2.0.0/24 -d 192.0.2.10/32', result)
+    # Logging and the verdict both render inside the auxiliary chain.
+    self.assertIn('-j LOG --log-prefix paired', result)
+    self.assertIn('-j ACCEPT', result)
+    # Term comment is rendered on the term chain only.
+    self.assertIn('-A I_paired -m comment --comment', result)
+    self.assertNotIn('-A I_paired-p0 -m comment', result)
+
+  def testAddressPairDenyAction(self):
+    self._PairNaming(self._PairNetworks())
+    pol = policy.ParsePolicy(self.PAIR_HEADER + """
+term paired {
+  address-pair:: OFFICE PROXY
+  action:: deny
+}
+""", self.naming)
+    result = str(iptables.Iptables(pol, EXP_INFO))
+    self.assertIn('-j DROP', result)
+    self.assertNotIn('-j ACCEPT', result)
+
+  def testAddressPairSkipsFamilyMismatch(self):
+    self._PairNaming(self._PairNetworks())
+    pol = policy.ParsePolicy(self.PAIR_HEADER_V6 + """
+term paired {
+  address-pair:: OFFICE PROXY
+  address-pair:: BUILD V4ONLY
+  action:: accept
+}
+""", self.naming)
+    result = str(iptables.Iptables(pol, EXP_INFO))
+    # Only the first pair line has IPv6 networks; the v4-only line is skipped,
+    # so no auxiliary chain is created for it.
+    self.assertIn('-N I_paired-p0', result)
+    self.assertNotIn('-N I_paired-p1', result)
+    self.assertIn('-s 2001:db8:1::/48 -d 2001:db8:10::10/128', result)
+    self.assertNotIn('10.1.0.0/24', result)
+    self.assertNotIn('203.0.113.0/24', result)
+
+  def testAddressPairDeterministic(self):
+    self._PairNaming(self._PairNetworks())
+    text = self.PAIR_HEADER + """
+term paired {
+  address-pair:: OFFICE PROXY
+  address-pair:: BUILD REGISTRY
+  protocol:: tcp
+  action:: accept
+}
+"""
+    first = str(iptables.Iptables(
+        policy.ParsePolicy(text, self.naming), EXP_INFO))
+    second = str(iptables.Iptables(
+        policy.ParsePolicy(text, self.naming), EXP_INFO))
+    self.assertEqual(first, second)
+
+  def testAddressPairLineBudget(self):
+    # 64 non-adjacent, unmergeable IPv4 /32s on each side of a single pair.
+    sources = [nacaddr.IPv4('10.%d.%d.1/32' % (i, 2 * i)) for i in range(64)]
+    destinations = [nacaddr.IPv4('192.0.2.%d/32' % (2 * i + 1))
+                    for i in range(32)]
+    destinations += [nacaddr.IPv4('198.51.100.%d/32' % (i + 1))
+                     for i in range(32)]
+    self.naming.GetNetAddr.side_effect = [sources, destinations]
+    pol = policy.ParsePolicy(self.PAIR_HEADER + """
+term paired {
+  address-pair:: MANY_SOURCES MANY_DESTINATIONS
+  action:: accept
+}
+""", self.naming)
+    result = str(iptables.Iptables(pol, EXP_INFO))
+    append_lines = [line for line in result.split('\n')
+                    if line.startswith('-A')]
+    self.assertLessEqual(len(append_lines), 300)
+    # Auxiliary chain still present and counted as part of the output.
+    self.assertIn('-N I_paired-p0', result)
 
 
 if __name__ == '__main__':

@@ -36,6 +36,7 @@ target:: iptables [INPUT|OUTPUT|FORWARD|custom] {ACCEPT|DROP} {truncatenames} {n
   *_nostate_: specifies to produce 'stateless' filter output (e.g. no connection tracking)_
 ## Term Format
 * _action::_ The action to take when matched. See Actions section for valid options.
+* _address-pair::_ Two network tokens, a source and a destination, which must match the packet as a couple. A term may contain several `address-pair` lines; a packet only matches a line when both its source and destination belong to the networks named on that same line, so unapproved source/destination combinations are never rendered. See the [Address-pair](#address-pair) section for details.
 * _comment::_ A text comment enclosed in double-quotes.  The comment can extend over multiple lines if desired, until a closing quote is encountered.
 * _counter::_ Update a counter for matching packets
 * _destination-address::_ One or more destination address tokens
@@ -87,3 +88,31 @@ target:: iptables [INPUT|OUTPUT|FORWARD|custom] {ACCEPT|DROP} {truncatenames} {n
 * _tcp-established::_ Only match established tcp connections, based on statefull match or TCP flags. Not supported for other protocols.
 * _tcp-initial::_ Only match initial packet for TCP protocol.
 * _urg::_ Match on URG flag being present.
+
+## Address-pair
+
+When separate `source-address` and `destination-address` lists are used, every source is combined with every destination, including combinations which were never approved. An `address-pair` line couples the two sides instead:
+
+```
+term paired-traffic {
+  comment:: "office hosts may only reach the proxy"
+  address-pair:: OFFICE_HOSTS PROXY_HOSTS
+  address-pair:: BUILD_HOSTS REGISTRY_HOSTS
+  protocol:: tcp
+  destination-port:: HTTPS
+  logging:: true
+  action:: accept
+}
+```
+
+Each line takes exactly two naming tokens (`address-pair:: SOURCE DESTINATION`). A packet matches the term only when its source address matches the first token and its destination address matches the second token of the same line. The term's protocol, source port, destination port and logging options apply to every line. When a packet matches several lines, the term's action and logging still execute only once.
+
+Rules and restrictions:
+
+* Only single address family iptables targets are supported. The default target renders IPv4 (`inet`); add the `inet6` option for an IPv6 only filter. A line which has no network of the rendered address family on either side is skipped for that family.
+* Alongside `address-pair` lines a term may only carry `comment`, `protocol`, `source-port`, `destination-port`, `logging` and a single `action`.
+* The only accepted actions are `accept` and `deny`.
+* Both tokens must be defined in the naming library; wrong column counts, undefined names, unsupported targets or unsupported term fields make `policy.ParsePolicy` raise a `ParseError`.
+
+Rendering details: each pair line gets its own auxiliary chain (named `<term-chain>-p0`, `<term-chain>-p1`, ...) linked from the term chain in declaration order. The first matching line reaches the term's verdict, so overlapping lines do not repeat the action or the log entry. The existing address optimization keeps the output bounded; for example, a single pair line of 64 unmergeable IPv4 `/32` addresses on each side renders at most 300 `-A` lines including the auxiliary chains.
+

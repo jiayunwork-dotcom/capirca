@@ -15,6 +15,7 @@
 
 """Iptables generator."""
 
+import copy
 import datetime
 import re
 from string import Template  # pylint: disable=g-importing-member
@@ -170,6 +171,10 @@ class Term(aclgenerator.Term):
               term=self.term_name,
               comment=str(line).replace('\"', '')))
 
+    # Address-pair terms keep source/destination addresses coupled per line.
+    if self.term.address_pairs:
+      return self._RenderAddressPairs(ret_str, protocol)
+
     # Unsupported configuration; in the case of 'accept' or 'next', we
     # skip the rule.  In other cases, we blow up (raise an exception)
     # to ensure that this is not considered valid configuration.
@@ -311,6 +316,80 @@ class Term(aclgenerator.Term):
     if self._POSTJUMP_FORMAT:
       ret_str.append(self._POSTJUMP_FORMAT.substitute(filter=self.filter,
                                                       term=self.term_name))
+
+    return '\n'.join(str(v) for v in ret_str if v)
+
+  def _RenderAddressPairs(self, ret_str, protocol):
+    """Render a term whose source/destination matches are paired per line.
+
+    Each address-pair line is rendered into its own auxiliary chain and linked
+    from the term chain in declaration order.  Packets only match a line when
+    both the source and destination addresses belong to the same line, and a
+    packet matching several lines only executes the term's action and logging
+    once because the first match terminates in the term's verdict.
+
+    Args:
+      ret_str: list of rendered lines already produced for the term, holding
+        the chain creation, jump and comment lines.
+      protocol: list of protocols valid for this address family.
+
+    Returns:
+      multi-line iptables string for the term.
+    """
+    if not protocol:
+      protocol = ['all']
+
+    # ports
+    source_port = []
+    destination_port = []
+    if self.term.source_port:
+      source_port = self.term.source_port
+    if self.term.destination_port:
+      destination_port = self.term.destination_port
+
+    log_hits = bool(self.term.logging)
+    action = self._action_table.get(str(self.term.action[0]))
+    family = self.AF_MAP[self.af]
+
+    matching_pairs = []
+    for index, pair in enumerate(self.term.address_pairs):
+      pair_saddr, pair_daddr = pair.AddressesOfVersion(family)
+      # A line without networks of the target family is skipped entirely.
+      if pair_saddr and pair_daddr:
+        matching_pairs.append((index, pair_saddr, pair_daddr))
+    # Nothing renders for this family, so skip the whole term like a normal
+    # term with no addresses of the configured family.
+    if not matching_pairs:
+      return ''
+
+    for index, pair_saddr, pair_daddr in matching_pairs:
+      term_saddr, exclude_saddr, term_daddr, exclude_daddr = (
+          self._CalculateAddresses(pair_saddr, [], pair_daddr, []))
+
+      pair_chain = '%s-p%d' % (self.term_name, index)
+      ret_str.append(self._TERM_FORMAT.substitute(term=pair_chain))
+      ret_str.append(self._PREJUMP_FORMAT.substitute(
+          filter=self.term_name, term=pair_chain))
+      # Rules belonging to the pair line must be appended to its own chain,
+      # so render them through a copy whose filter/term name point at it.
+      pair_term = copy.copy(self)
+      pair_term.filter = self.term_name
+      pair_term.term_name = pair_chain
+      for saddr in exclude_saddr:
+        ret_str.extend(pair_term._FormatPart(
+            '', saddr, '', '', '', '', '', '', '', ([], []), '', '', False,
+            self._action_table.get('next')))
+      for daddr in exclude_daddr:
+        ret_str.extend(pair_term._FormatPart(
+            '', '', '', daddr, '', '', '', '', '', ([], []), '', '', False,
+            self._action_table.get('next')))
+      for saddr in term_saddr:
+        for daddr in term_daddr:
+          for proto in protocol:
+            ret_str.extend(pair_term._FormatPart(
+                str(proto), saddr, source_port, daddr, destination_port,
+                self.options, [], '', '', ([], []), '', '', log_hits,
+                action))
 
     return '\n'.join(str(v) for v in ret_str if v)
 
@@ -662,7 +741,8 @@ class Iptables(aclgenerator.ACLGenerator):
                          'packet_length',
                          'routing_instance',
                          'source_interface',
-                         'source_prefix'}
+                         'source_prefix',
+                         'address_pairs'}
 
     supported_sub_tokens.update(
         {'option': {'established',

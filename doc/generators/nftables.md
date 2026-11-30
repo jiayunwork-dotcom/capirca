@@ -36,6 +36,7 @@ When reporting bugs about this generator ensure to include:
 ## Term Format
 
 - _action::_ The action to take when matched. Refer to Sub-tokens -> Actions for valid options.
+- _address-pair::_ Two network tokens, a source and a destination, which must match the packet as a couple. A term may contain several `address-pair` lines; a packet only matches a line when both its source and destination belong to the networks named on that same line, so unapproved source/destination combinations are never rendered. See the [Address-pair](#address-pair) section for details.
 - _comment::_ A text comment enclosed in double-quotes. The comment can extend over multiple lines if desired, until a closing quote is encountered.
 - _destination-address::_ One or more destination address tokens.
 - _destination-port::_ One or more service definition tokens.
@@ -141,3 +142,34 @@ source: https://www.netfilter.org/projects/nftables/manpage.html
 ### Option
 
 - _tcp-established_ and _established_ will cause the term to not be rendered in the final NFT configuration. See 'Important' section above.
+
+## Address-pair
+
+When separate `source-address` and `destination-address` lists are used, every source is combined with every destination, including combinations which were never approved. An `address-pair` line couples the two sides instead:
+
+```
+header {
+  target:: nftables inet input
+}
+term paired-traffic {
+  comment:: "office hosts may only reach the proxy"
+  address-pair:: OFFICE_HOSTS PROXY_HOSTS
+  address-pair:: BUILD_HOSTS REGISTRY_HOSTS
+  protocol:: tcp
+  destination-port:: HTTPS
+  logging:: true
+  action:: accept
+}
+```
+
+Each line takes exactly two naming tokens (`address-pair:: SOURCE DESTINATION`). A packet matches the term only when its source address matches the first token and its destination address matches the second token of the same line. The term's protocol, source port, destination port and logging options apply to every line. When a packet matches several lines, the single chain verdict guarantees that the term's action and logging run at most once.
+
+Rules and restrictions:
+
+- Only the single address family `inet` (IPv4) and `inet6` (IPv6) targets support `address-pair`; the mixed `inet` nftables table family (header option `mixed`) does not. A line which has no network of the target address family on either side is skipped for that family.
+- Alongside `address-pair` lines a term may only carry `comment`, `protocol`, `source-port`, `destination-port`, `logging` and a single `action`.
+- The only accepted actions are `accept` and `deny` (deny renders as `drop`).
+- Both tokens must be defined in the naming library; wrong column counts, undefined names, unsupported targets or unsupported term fields make `policy.ParsePolicy` raise a `ParseError`.
+
+Each pair line renders as one rule inside the term's chain. Terms stay in their declaration order, so the chain structure and the rendered output are identical across repeated generations and independent of whether the iptables or nftables generator is invoked first.
+

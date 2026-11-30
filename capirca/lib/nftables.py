@@ -424,6 +424,43 @@ class Term(aclgenerator.Term):
       statement[0] = statement[0] + Add(comment)
     return statement
 
+  def _PairRules(self, address_family, interface, options, verdict, comment):
+    """Build the ruleset of an address-pair term for one nftables family.
+
+    Each address-pair line is rendered as its own rule.  A line lacking
+    addresses of the requested family is skipped.  Protocols and ports still
+    apply to every line, and the single chain verdict guarantees the term's
+    action and logging run at most once per packet even when several lines
+    match.
+
+    Args:
+      address_family: nftables family, 'ip' or 'ip6'.
+      interface: preformatted source/destination interface statement.
+      options: preformatted option/log/counter statement.
+      verdict: nftables verdict string.
+      comment: preformatted comment statement.
+
+    Returns:
+      list of nftables rule strings; empty when no line matches the family.
+    """
+    family_version = 4 if address_family == ip4 else 6
+    pair_rules = []
+    for pair in self.term.address_pairs:
+      source, destination = pair.AddressesOfVersion(family_version)
+      if not source or not destination:
+        continue
+      address_list = self._AddrStatement(
+          address_family, source, destination)
+      if not address_list:
+        continue
+      proto_and_ports = self.PortsAndProtocols(
+          address_family, self.term.protocol, self.term.source_port,
+          self.term.destination_port, self.term.icmp_type)
+      pair_rules.extend(self.GroupExpressions(
+          interface, address_list, proto_and_ports, options, verdict,
+          comment))
+    return pair_rules
+
   def _AddrStatement(self, address_family, src_addr, dst_addr):
     """Builds an NFTables address statement.
 
@@ -511,6 +548,13 @@ class Term(aclgenerator.Term):
     address_families = [self.address_family
                        ] if self.address_family != mixed else [ip4, ip6]
     for address_family in address_families:
+      if self.term.address_pairs:
+        nftable_rule = self._PairRules(
+            address_family, interface, opt, verdict, comment)
+        if not nftable_rule:
+          continue
+        term_ruleset.extend(nftable_rule)
+        continue
       # ADDRESS handling.
       address_list = self._AddrStatement(address_family,
                                          self.term.source_address,
@@ -639,6 +683,7 @@ class Nftables(aclgenerator.ACLGenerator):
     # undercase form, eg, icmp_type (not icmp-type)
     supported_tokens = {
         'action',
+        'address_pairs',
         'comment',
         'destination_address',
         'destination_address_exclude',

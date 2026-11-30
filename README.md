@@ -308,6 +308,13 @@ refer to the generator specific documentation and code base.
 
 *   **address**
     *   one or more network address tokens matches either source or destination.
+*   **address-pair**
+    *   (iptables, nftables only) two network tokens per line, a source and a
+        destination, which must match the packet as a couple. A packet only
+        matches a line when both its source and destination belong to the
+        networks named on that same line. See
+        [doc/generators/iptables.md](doc/generators/iptables.md) and
+        [doc/generators/nftables.md](doc/generators/nftables.md).
 *   **counter**
     *   (Juniper only) enable filter-based generic routing encapsulation (GRE)
         tunneling using the specified tunnel template.

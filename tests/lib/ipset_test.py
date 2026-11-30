@@ -70,6 +70,7 @@ term good-term-4 {
 
 SUPPORTED_TOKENS = {
     'action',
+    'address_pairs',
     'comment',
     'counter',
     'destination_address',

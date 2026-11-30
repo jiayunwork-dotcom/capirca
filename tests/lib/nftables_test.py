@@ -44,6 +44,7 @@ class DictObj:
 # "logging" is not a token.
 SUPPORTED_TOKENS = frozenset({
     'action',
+    'address_pairs',
     'comment',
     'destination_address',
     'destination_address_exclude',
@@ -1138,6 +1139,103 @@ class NftablesTest(parameterized.TestCase):
       self.assertIn('table bridge', str(data))
     else:
       self.assertNotIn('table bridge', str(data))
+
+  # Address-pair term tests.
+  PAIR_HEADER = HEADER_TEMPLATE % 'inet input'
+  PAIR_HEADER_V6 = HEADER_TEMPLATE % 'inet6 input'
+
+  def _PairNetworks(self):
+    return {
+        'OFFICE': [nacaddr.IPv4('10.1.0.0/24'),
+                   nacaddr.IPv6('2001:db8:1::/48')],
+        'BUILD': [nacaddr.IPv4('10.2.0.0/24'),
+                  nacaddr.IPv6('2001:db8:2::/48')],
+        'PROXY': [nacaddr.IPv4('192.0.2.10/32'),
+                  nacaddr.IPv6('2001:db8:10::10/128')],
+        'REGISTRY': [nacaddr.IPv4('198.51.100.20/32'),
+                     nacaddr.IPv6('2001:db8:20::20/128')],
+        'V4ONLY': [nacaddr.IPv4('203.0.113.0/24')],
+    }
+
+  def _PairNaming(self, networks):
+    self.naming.GetNetAddr.side_effect = lambda token: networks[token]
+    self.naming.GetServiceByProto.return_value = ['443']
+
+  def testAddressPairRules(self):
+    self._PairNaming(self._PairNetworks())
+    pol = policy.ParsePolicy(self.PAIR_HEADER + """
+term paired {
+  comment:: "office to proxy, build to registry"
+  address-pair:: OFFICE PROXY
+  address-pair:: BUILD REGISTRY
+  protocol:: tcp
+  destination-port:: HTTPS
+  logging:: true
+  action:: accept
+}
+""", self.naming)
+    result = str(nftables.Nftables(pol, EXP_INFO))
+    # One rule per pair line, keeping source and destination coupled.
+    self.assertIn(
+        'ip saddr 10.1.0.0/24 ip daddr 192.0.2.10/32 '
+        'tcp dport 443', result)
+    self.assertIn(
+        'ip saddr 10.2.0.0/24 ip daddr 198.51.100.20/32 '
+        'tcp dport 443', result)
+    # Unapproved cross combinations never appear.
+    self.assertNotIn('ip saddr 10.1.0.0/24 ip daddr 198.51.100.20/32', result)
+    self.assertNotIn('ip saddr 10.2.0.0/24 ip daddr 192.0.2.10/32', result)
+    # Logging, the single verdict and the comment appear on each pair rule.
+    self.assertEqual(2, result.count('log prefix "paired" accept'))
+    self.assertIn('comment "office to proxy, build to registry"', result)
+
+  def testAddressPairDenyAction(self):
+    self._PairNaming(self._PairNetworks())
+    pol = policy.ParsePolicy(self.PAIR_HEADER + """
+term paired {
+  address-pair:: OFFICE PROXY
+  action:: deny
+}
+""", self.naming)
+    result = str(nftables.Nftables(pol, EXP_INFO))
+    self.assertIn('ip daddr 192.0.2.10/32 drop', result)
+    # The pair rule carries the drop verdict; accept only appears in the
+    # base chain's stateful rule.
+    self.assertNotIn('ip daddr 192.0.2.10/32 accept', result)
+
+  def testAddressPairSkipsFamilyMismatch(self):
+    self._PairNaming(self._PairNetworks())
+    pol = policy.ParsePolicy(self.PAIR_HEADER_V6 + """
+term paired {
+  address-pair:: OFFICE PROXY
+  address-pair:: BUILD V4ONLY
+  action:: accept
+}
+""", self.naming)
+    result = str(nftables.Nftables(pol, EXP_INFO))
+    # Only the first pair line has IPv6 networks; the v4-only line is skipped.
+    self.assertIn(
+        'ip6 saddr 2001:db8:1::/48 ip6 daddr 2001:db8:10::10/128', result)
+    self.assertNotIn('203.0.113.0/24', result)
+    # The paired chain holds exactly one verdict rule.
+    paired_chain = result.split('chain paired {', 1)[1].split('}', 1)[0]
+    self.assertEqual(1, paired_chain.count('accept'))
+
+  def testAddressPairDeterministic(self):
+    self._PairNaming(self._PairNetworks())
+    text = self.PAIR_HEADER + """
+term paired {
+  address-pair:: OFFICE PROXY
+  address-pair:: BUILD REGISTRY
+  protocol:: tcp
+  action:: accept
+}
+"""
+    first = str(nftables.Nftables(
+        policy.ParsePolicy(text, self.naming), EXP_INFO))
+    second = str(nftables.Nftables(
+        policy.ParsePolicy(text, self.naming), EXP_INFO))
+    self.assertEqual(first, second)
 
 
 if __name__ == '__main__':
