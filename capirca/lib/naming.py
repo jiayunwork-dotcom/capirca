@@ -45,6 +45,7 @@ DNS = 53/tcp
 """
 
 import glob
+import io
 import os
 import re
 
@@ -122,8 +123,19 @@ class Naming:
      port_re: Regular Expression matching valid port entries.
   """
 
-  def __init__(self, naming_dir=None, naming_file=None, naming_type=None):
-    """Set the default values for a new Naming object."""
+  def __init__(self, naming_dir=None, naming_file=None, naming_type=None,
+               file_reader=None):
+    """Set the default values for a new Naming object.
+
+    Args:
+      naming_dir: directory containing naming definition files.
+      naming_file: a single definition file name to parse alongside naming_dir.
+      naming_type: type of the single definition file ('services' or
+        'networks').
+      file_reader: optional callable taking a filename and returning the raw
+        file bytes. Used to route reads through an input manifest snapshot so
+        the hashed bytes are the bytes parsed. Defaults to reading from disk.
+    """
     self.current_symbol = None
     self.services = {}
     self.networks = {}
@@ -134,13 +146,17 @@ class Naming:
     self.token_re = re.compile(r'(^[-_A-Z0-9]+$)', re.IGNORECASE)
     if naming_file and naming_type:
       filename = os.path.sep.join([naming_dir, naming_file])  # pyrefly: ignore[no-matching-overload]
-      with open(filename, 'r') as file_handle:
-        self._ParseFile(file_handle, naming_type)
+      if file_reader is not None:
+        self._ParseFile(
+            io.StringIO(file_reader(filename).decode('utf-8')), naming_type)
+      else:
+        with open(filename, 'r') as file_handle:
+          self._ParseFile(file_handle, naming_type)
     elif naming_dir:
-      self._Parse(naming_dir, 'services')
+      self._Parse(naming_dir, 'services', file_reader=file_reader)
       self._CheckUnseen('services')
 
-      self._Parse(naming_dir, 'networks')
+      self._Parse(naming_dir, 'networks', file_reader=file_reader)
       self._CheckUnseen('networks')
 
   def _CheckUnseen(self, def_type):
@@ -499,7 +515,7 @@ class Naming:
       i.parent_token = token
     return returnlist
 
-  def _Parse(self, defdirectory, def_type):
+  def _Parse(self, defdirectory, def_type, file_reader=None):
     """Parse files of a particular type for tokens and values.
 
     Given a directory name and the type (services|networks) to
@@ -509,6 +525,8 @@ class Naming:
     Args:
       defdirectory: Path to directory containing definition files.
       def_type: Type of definitions to parse
+      file_reader: optional callable taking a filename and returning the raw
+        file bytes, used to route definition reads through an input snapshot.
 
     Raises:
       NoDefinitionsError: if no definitions are found.
@@ -527,8 +545,13 @@ class Naming:
 
     for current_file in file_names:
       try:
-        with open(current_file, 'r') as file_handle:
-          self._ParseFile(file_handle, def_type)
+        if file_reader is not None:
+          self._ParseFile(
+              io.StringIO(file_reader(current_file).decode('utf-8')),
+              def_type)
+        else:
+          with open(current_file, 'r') as file_handle:
+            self._ParseFile(file_handle, def_type)
       except IOError as error_info:
         raise NoDefinitionsError('%s' % error_info)
 

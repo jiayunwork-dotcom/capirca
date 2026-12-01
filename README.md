@@ -702,6 +702,9 @@ absl.logging:
 capirca.aclgen:
   --base_directory: The base directory to look for acls; typically where you'd find ./corp and ./prod
     (default: './policies')
+  --check_input_manifest: Path to a previously reviewed input manifest. The run compiles only the policy
+    entries listed in the manifest and fails unless every input file and digest matches. Mutually
+    exclusive with --write_input_manifest.
   --config_file: A yaml file with the configuration options for capirca;
     repeat this option to specify a list of values
   --[no]debug: Debug messages
@@ -728,6 +731,9 @@ capirca.aclgen:
     (default: 'false')
   --[no]verbose: Verbose messages
     (default: 'false')
+  --write_input_manifest: Path to write an input manifest recording every policy, include and naming
+    definition file (with SHA-256 digests) used by this run. The manifest is written together with the
+    rendered ACLs. Mutually exclusive with --check_input_manifest.
 
 absl.flags:
   --flagfile: Insert flag definitions from the given file into the command line.
@@ -743,6 +749,73 @@ any duplicate configurations will be overriden, not merged.
 
 The command line arguments take precendence over any settings passed via the
 configuration files.
+
+### Input Manifests (review-then-deploy)
+
+A firewall policy review must cover *everything* that influences the rendered
+ACL: the selected policy files, the `#include` files they pull in
+recursively, and the network/service definition files used for name
+resolution. Input manifests record exactly that set, with a SHA-256 digest of
+the raw bytes of every input, so a deployment run can prove it compiles the
+same bytes that were reviewed even when shared includes or network
+definitions have changed in the meantime.
+
+Two mutually exclusive flags are provided (specifying both is an error):
+
+*   `--write_input_manifest=PATH` compiles normally and, after every policy
+    renders successfully, writes a UTF-8 JSON manifest alongside the rendered
+    ACLs. Existing ACL selection, input and output options are unchanged; the
+    manifest is a separate output file.
+*   `--check_input_manifest=PATH` compiles against a previously written and
+    reviewed manifest. The selected policy entries, the complete set of
+    policy/include/definition files read, and each file's SHA-256 digest must
+    match the manifest exactly, or the run exits non-zero and writes nothing.
+
+A manifest contains two arrays:
+
+*   `policies`: the policy files selected as compilation entries, as paths
+    relative to `--base_directory`, sorted lexicographically.
+*   `files`: one object per input file with `root` (`policy` for policies and
+    includes, `definitions` for naming definition files), `path` relative to
+    that root using `/` separators, and `sha256` (lowercase hex SHA-256 of the
+    file's raw bytes). Records are unique and sorted by `(root, path)`.
+
+All reads go through one consistent snapshot: the bytes that are hashed are
+the bytes handed to the parser and renderers, and parallel renderer workers
+share the same cached content. Output is only written once every policy has
+rendered and the manifest has been recorded or verified; any malformed
+manifest, missing/extra input, digest mismatch, or read/parse/render failure
+aborts with exit code 1 and leaves existing ACLs and manifests untouched.
+When neither flag is given, `aclgen` behaves exactly as before.
+
+A typical review-to-deployment flow, reusing the repository's multi-target
+policies, shared include and network/service definitions:
+
+```bash
+# 1. On the review host: render and record the reviewed inputs.
+aclgen \
+  --base_directory=./policies \
+  --definitions_directory=./def \
+  --output_directory=./filters \
+  --write_input_manifest=./review/input-manifest.json
+
+# 2. Review the rendered ACLs and input-manifest.json, then ship both
+#    (plus the manifest) to the deployment host.
+
+# 3. On the deployment host: refuse to deploy unless every policy, include
+#    and definition still matches the reviewed bytes.
+aclgen \
+  --base_directory=./policies \
+  --definitions_directory=./def \
+  --output_directory=./filters \
+  --check_input_manifest=./review/input-manifest.json
+```
+
+The same flags work for a single policy, e.g.
+`--policy_file=./policies/pol/sample_multitarget.pol --write_input_manifest=...`,
+in which case `policies` lists just that one entry while `files` still
+includes its shared include (`includes/untrusted-networks-blocking.inc`) and
+the naming definitions.
 
 The default `capirca` configurations in a YAML format follows:
 
@@ -761,6 +834,8 @@ ignore_directories:
 max_renderers: 10
 shade_check: true
 exp_info: 2
+write_input_manifest:
+check_input_manifest:
 ```
 
 [Back to Top](#table-of-contents)

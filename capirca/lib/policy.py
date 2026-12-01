@@ -3337,11 +3337,14 @@ parser = yacc.yacc(write_tables=False, debug=0, errorlog=yacc.NullLogger())
 # pylint: enable=g-docstring-missing-newline
 
 
-def _ReadFile(filename):
+def _ReadFile(filename, *, file_reader=None):
   """Read data from a file if it exists.
 
   Args:
     filename: str - Filename
+    file_reader: optional callable taking a filename and returning the raw
+      file bytes. Used to route reads through an input manifest snapshot so the
+      hashed bytes are the bytes parsed. Defaults to reading from disk.
 
   Returns:
     data: str contents of file.
@@ -3351,6 +3354,8 @@ def _ReadFile(filename):
     FileReadError: Any error resulting from trying to open/read file.
   """
   logging.debug('ReadFile(%s)', filename)
+  if file_reader is not None:
+    return file_reader(filename).decode('utf-8')
   if os.path.exists(filename):
     try:
       data = open(filename, 'r').read()
@@ -3380,7 +3385,7 @@ def _SubDirectory(child, parent):
   )
 
 
-def _Preprocess(data, max_depth=5, base_dir=''):
+def _Preprocess(data, max_depth=5, base_dir='', file_reader=None):
   """Search input for include statements and import specified include file.
 
   Search input for include statements and if found, import specified file
@@ -3390,6 +3395,8 @@ def _Preprocess(data, max_depth=5, base_dir=''):
     data: A string of Policy file data.
     max_depth: Maximum depth of included files
     base_dir: Base path string where to look for policy or include files
+    file_reader: optional callable taking a filename and returning raw file
+      bytes, used for reading included files.
 
   Returns:
     A string containing result of the processed input data
@@ -3415,17 +3422,30 @@ def _Preprocess(data, max_depth=5, base_dir=''):
             '%s'
             % ('Included file is from invalid directory: %s.' % include_file)
         )
-      data = _ReadFile(include_file_path)
+      data = _ReadFile(include_file_path, **_reader_kwargs(file_reader))
       # recursively handle includes in included data
-      inc_data = _Preprocess(data, max_depth - 1, base_dir=base_dir)
+      inc_data = _Preprocess(
+          data, max_depth - 1, base_dir=base_dir, file_reader=file_reader)
       rval.extend(inc_data)
     else:
       rval.append(line)
   return rval
 
 
+def _reader_kwargs(file_reader):
+  """Return keyword args for _ReadFile, omitting an unused reader.
+
+  Keeps _ReadFile's call signature unchanged (and existing mock assertions
+  valid) when no manifest snapshot is in use.
+  """
+  if file_reader is None:
+    return {}
+  return {'file_reader': file_reader}
+
+
 def ParseFile(
-    filename, definitions=None, optimize=True, base_dir='', shade_check=False
+    filename, definitions=None, optimize=True, base_dir='', shade_check=False,
+    file_reader=None,
 ):
   """Parse the policy contained in file, optionally provide a naming object.
 
@@ -3437,11 +3457,13 @@ def ParseFile(
     optimize: bool - whether to summarize networks and services.
     base_dir: base path string to look for acls or include files.
     shade_check: bool - whether to raise an exception when a term is shaded.
+    file_reader: optional callable taking a filename and returning raw file
+      bytes, used for reading the policy and its includes.
 
   Returns:
     policy object or False (if parse error).
   """
-  data = _ReadFile(filename)
+  data = _ReadFile(filename, **_reader_kwargs(file_reader))
   p = ParsePolicy(
       data,
       definitions,
@@ -3449,6 +3471,7 @@ def ParseFile(
       base_dir=base_dir,
       shade_check=shade_check,
       filename=filename,
+      file_reader=file_reader,
   )
   return p
 
@@ -3460,6 +3483,7 @@ def ParsePolicy(
     base_dir='',
     shade_check=False,
     filename='',
+    file_reader=None,
 ):
   """Parse the policy in 'data', optionally provide a naming object.
 
@@ -3472,6 +3496,8 @@ def ParsePolicy(
     base_dir: base path string to look for acls or include files.
     shade_check: bool - whether to raise an exception when a term is shaded.
     filename: string - filename used by the policy.
+    file_reader: optional callable taking a filename and returning raw file
+      bytes, used for reading includes referenced by the policy.
 
   Returns:
     policy object or False (if parse error).
@@ -3486,7 +3512,8 @@ def ParsePolicy(
 
     lexer = lex.lex()
 
-    preprocessed_data = '\n'.join(_Preprocess(data, base_dir=base_dir))
+    preprocessed_data = '\n'.join(
+        _Preprocess(data, base_dir=base_dir, file_reader=file_reader))
     policy = parser.parse(preprocessed_data, lexer=lexer)
     policy.filename = filename
     return policy

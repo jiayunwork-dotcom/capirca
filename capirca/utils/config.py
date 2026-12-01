@@ -14,7 +14,9 @@ defaults = {
     'ignore_directories': ['DEPRECATED', 'def'],
     'max_renderers': 10,
     'shade_check': False,
-    'exp_info': 2
+    'exp_info': 2,
+    'write_input_manifest': None,
+    'check_input_manifest': None,
 }
 
 
@@ -42,6 +44,8 @@ def flags_to_dict(absl_flags):
       'max_renderers': absl_flags.max_renderers,
       'shade_check': absl_flags.shade_check,
       'exp_info': absl_flags.exp_info,
+      'write_input_manifest': absl_flags.write_input_manifest,
+      'check_input_manifest': absl_flags.check_input_manifest,
   }
 
   return {

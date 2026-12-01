@@ -15,9 +15,11 @@
 """Renders policy source files into actual Access Control Lists."""
 import copy
 import multiprocessing
+import os
 import pathlib
 import sys
-from typing import Iterator, List, Tuple, cast
+import tempfile
+from typing import Callable, Iterator, List, Optional, Tuple, cast
 
 from absl import app
 from absl import flags
@@ -58,6 +60,7 @@ from capirca.lib import speedway
 from capirca.lib import srxlo
 from capirca.lib import windows_advfirewall
 from capirca.utils import config
+from capirca.utils import inputmanifest
 
 FLAGS = flags.FLAGS
 WriteList = List[Tuple[pathlib.Path, str]]
@@ -113,6 +116,18 @@ def SetupFlags():
   flags.DEFINE_multi_string(
       'config_file', None,
       'A yaml file with the configuration options for capirca')
+  flags.DEFINE_string(
+      'write_input_manifest', None,
+      'Path to write an input manifest recording every policy, include and '
+      'naming definition file (with SHA-256 digests) used by this run. The '
+      'manifest is written together with the rendered ACLs. Mutually '
+      'exclusive with --check_input_manifest.')
+  flags.DEFINE_string(
+      'check_input_manifest', None,
+      'Path to a previously reviewed input manifest. The run compiles only '
+      'the policy entries listed in the manifest and fails unless every '
+      'input file and digest matches. Mutually exclusive with '
+      '--write_input_manifest.')
 
 
 class Error(Exception):
@@ -129,6 +144,10 @@ class ACLGeneratorError(Error):
 
 class ACLParserError(Error):
   """Raised when the ACL parser fails."""
+
+
+# Re-exported so callers can catch every manifest failure from one location.
+ManifestError = inputmanifest.ManifestError
 
 
 def SkipLines(text, skip_line_func=False):
@@ -149,7 +168,8 @@ def SkipLines(text, skip_line_func=False):
 def RenderFile(base_directory: str, input_file: pathlib.Path,
                output_directory: pathlib.Path, definitions: naming.Naming,
                exp_info: int, optimize: bool, shade_check: bool,
-               write_files: WriteList):
+               write_files: WriteList,
+               file_reader: Optional[Callable[[str], bytes]] = None):
   """Render a single file.
 
   Args:
@@ -162,6 +182,8 @@ def RenderFile(base_directory: str, input_file: pathlib.Path,
     optimize: a boolean indicating if we should turn on optimization or not.
     shade_check: should we raise an error if a term is completely shaded
     write_files: a list of file tuples, (output_file, acl_text), to write
+    file_reader: optional callable returning the raw bytes for a given path,
+      used to read the policy and its includes from an input manifest snapshot.
   """
   output_relative = input_file.relative_to(base_directory).parent.parent
   output_directory = output_directory / output_relative
@@ -204,9 +226,13 @@ def RenderFile(base_directory: str, input_file: pathlib.Path,
   lipfcl = False
 
   try:
-    with open(input_file) as f:
-      conf = f.read()
-      logging.debug('opened and read %s', input_file)
+    if file_reader is not None:
+      conf = file_reader(str(input_file)).decode('utf-8')
+      logging.debug('read %s through input snapshot', input_file)
+    else:
+      with open(input_file) as f:
+        conf = f.read()
+        logging.debug('opened and read %s', input_file)
   except IOError as e:
     logging.warning('bad file: \n%s', e)
     raise
@@ -217,10 +243,13 @@ def RenderFile(base_directory: str, input_file: pathlib.Path,
         definitions,
         optimize=optimize,
         base_dir=base_directory,
-        shade_check=shade_check)
+        shade_check=shade_check,
+        file_reader=file_reader)
   except policy.ShadingError as e:
     logging.warning('shading errors for %s:\n%s', input_file, e)
     return
+  except inputmanifest.ManifestError:
+    raise
   except (policy.Error, naming.Error):
     raise ACLParserError('Error parsing policy file %s:\n%s%s' %
                          (input_file, sys.exc_info()[0], sys.exc_info()[1]))
@@ -616,10 +645,100 @@ def _WriteFile(output_file: pathlib.Path, file_contents: str):
     raise
 
 
+def _WriteManifest(manifest_path: pathlib.Path, manifest_text: str):
+  """Write a UTF-8 JSON input manifest atomically.
+
+  The manifest is written to a temporary file in the same directory and then
+  renamed into place, so a failure can never leave a partially written or
+  truncated manifest behind.
+
+  Args:
+    manifest_path: Path of the manifest file.
+    manifest_text: Serialized manifest contents.
+  """
+  try:
+    parent_path = manifest_path.parent
+    if not parent_path.is_dir():
+      parent_path.mkdir(parents=True, exist_ok=True)
+    # newline='' keeps the serialized '\n' bytes intact on every platform.
+    with tempfile.NamedTemporaryFile(
+        mode='w',
+        encoding='utf-8',
+        newline='',
+        dir=parent_path,
+        prefix=manifest_path.name + '.',
+        suffix='.tmp',
+        delete=False,
+    ) as tmp:
+      tmp_path = pathlib.Path(tmp.name)
+      try:
+        logging.info('writing input manifest: %s', manifest_path)
+        tmp.write(manifest_text)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+      except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    os.replace(tmp_path, manifest_path)
+  except OSError:
+    logging.warning('error while writing manifest: %s', manifest_path)
+    raise
+
+
+def _PreflightPolicies(base_directory: str,
+                       policies: List[pathlib.Path],
+                       definitions: naming.Naming,
+                       optimize: bool,
+                       shade_check: bool,
+                       snapshot: inputmanifest.InputSnapshot) -> None:
+  """Parse every entry once in the parent process to collect all inputs.
+
+  This populates the snapshot with the entry policies and every recursively
+  expanded include before renderer workers are started, so the manifest is
+  complete and every worker compiles the same cached bytes.
+
+  Args:
+    base_directory: the base directory to look for acls and includes.
+    policies: the policy entry files selected for compilation.
+    definitions: the naming definitions object.
+    optimize: whether to turn on optimization.
+    shade_check: whether to raise an error if a term is completely shaded.
+    snapshot: the input snapshot used for every read.
+
+  Raises:
+    ACLParserError: if an entry policy cannot be parsed.
+  """
+  for input_file in policies:
+    conf = snapshot.ReadPolicyFile(str(input_file)).decode('utf-8')
+    try:
+      parsed = policy.ParsePolicy(
+          conf,
+          definitions,
+          optimize=optimize,
+          base_dir=base_directory,
+          shade_check=shade_check,
+          file_reader=snapshot.ReadPolicyFile)
+    except policy.ShadingError as e:
+      # RenderFile skips shaded policies too; the file is still an input.
+      logging.warning('shading errors for %s:\n%s', input_file, e)
+      continue
+    except inputmanifest.ManifestError:
+      raise
+    except (policy.Error, naming.Error):
+      raise ACLParserError('Error parsing policy file %s:\n%s%s' %
+                           (input_file, sys.exc_info()[0],
+                            sys.exc_info()[1]))
+    if parsed is False:
+      raise ACLParserError(
+          'Error parsing policy file %s' % input_file)
+
+
 def Run(base_directory: str, definitions_directory: str, policy_file: str,
         output_directory: str, exp_info: int, max_renderers: int,
         ignore_directories: List[str], optimize: bool, shade_check: bool,
-        context: multiprocessing.context.BaseContext):
+        context: multiprocessing.context.BaseContext,
+        write_input_manifest: Optional[str] = None,
+        check_input_manifest: Optional[str] = None):
   """Generate ACLs.
 
   Args:
@@ -635,12 +754,42 @@ def Run(base_directory: str, definitions_directory: str, policy_file: str,
     optimize: a boolean indicating if we should turn on optimization or not.
     shade_check: should we raise an error if a term is completely shaded.
     context: multiprocessing context
+    write_input_manifest: if set, write an input manifest recording every
+      compiled input to this path. Mutually exclusive with
+      check_input_manifest.
+    check_input_manifest: if set, verify every compiled input against the
+      manifest at this path before rendering. Mutually exclusive with
+      write_input_manifest.
+
+  Raises:
+    ManifestError: when manifest arguments conflict, the manifest is invalid
+      or the compiled inputs do not match the reviewed manifest. No ACL or
+      manifest is written in that case.
   """
+  if write_input_manifest is not None and check_input_manifest is not None:
+    raise inputmanifest.ManifestError(
+        '--write_input_manifest and --check_input_manifest are mutually '
+        'exclusive; specify at most one')
+
+  manifest_mode = (write_input_manifest is not None or
+                   check_input_manifest is not None)
+
+  snapshot: Optional[inputmanifest.InputSnapshot] = None
+  file_reader: Optional[Callable[[str], bytes]] = None
+  if manifest_mode:
+    snapshot = inputmanifest.InputSnapshot(base_directory,
+                                           definitions_directory)
+    file_reader = snapshot.ReadPolicyFile
+
   definitions = None
   try:
-    definitions = naming.Naming(definitions_directory)
+    definitions = naming.Naming(
+        definitions_directory,
+        file_reader=(snapshot.ReadDefinitionFile if snapshot else None))
   except naming.NoDefinitionsError:
     err_msg = 'bad definitions directory: %s' % definitions_directory
+    if manifest_mode:
+      raise inputmanifest.ManifestError(err_msg)
     logging.fatal(err_msg)
     return  # static type analyzer can't detect that logging.fatal exits program
 
@@ -653,18 +802,60 @@ def Run(base_directory: str, definitions_directory: str, policy_file: str,
   if policy_file:
     # render just one file
     logging.info('rendering one file')
-    RenderFile(base_directory, pathlib.Path(policy_file),
-               pathlib.Path(output_directory), definitions, exp_info, optimize,
-               shade_check, write_files)
-  elif max_renderers == 1:
-    # If only one process, run it sequentially
+    policies = [pathlib.Path(policy_file)]
+  else:
     policies = DescendDirectory(base_directory, ignore_directories)
+
+  if manifest_mode:
+    assert snapshot is not None
+    # Collect entry policies and every recursively expanded include before
+    # checking the manifest or starting workers, so verification sees the
+    # complete, consistent set of bytes that will be compiled. Any parse
+    # failure aborts the whole manifest run before output is written.
+    try:
+      _PreflightPolicies(base_directory, policies, definitions, optimize,
+                         shade_check, snapshot)
+    except (ACLParserError, inputmanifest.ManifestError) as e:
+      raise inputmanifest.ManifestError(
+          'input collection failed before rendering: %s' % e)
+    if check_input_manifest is not None:
+      manifest = inputmanifest.LoadManifest(check_input_manifest)
+      snapshot.Verify(manifest, policies)
+      logging.info('input manifest verified: %s', check_input_manifest)
+    if write_input_manifest is not None:
+      # Serialize up front: a formatting error must not leave partial output.
+      manifest_text = snapshot.SerializeManifest(policies)
+
+  if policy_file:
+    # Render one file; a failure raises directly rather than going through a
+    # worker pool, so convert it consistently in manifest mode.
+    try:
+      RenderFile(base_directory, policies[0], pathlib.Path(output_directory),
+                 definitions, exp_info, optimize, shade_check, write_files,
+                 file_reader)
+    except (ACLParserError, ACLGeneratorError,
+            inputmanifest.ManifestError) as e:
+      if manifest_mode:
+        raise inputmanifest.ManifestError(
+            'rendering failed; no ACLs or manifest were written: %s' % e)
+      raise
+  elif max_renderers == 1:
+    # If only one process, run it sequentially. Preserve the legacy behavior
+    # of surfacing render errors directly; manifest mode converts them so the
+    # whole batch aborts before any output is written.
     for pol in policies:
-      RenderFile(base_directory, pol, pathlib.Path(output_directory),
-                 definitions, exp_info, optimize, shade_check, write_files)
+      try:
+        RenderFile(base_directory, pol, pathlib.Path(output_directory),
+                   definitions, exp_info, optimize, shade_check, write_files,
+                   file_reader)
+      except (ACLParserError, ACLGeneratorError,
+              inputmanifest.ManifestError) as e:
+        if manifest_mode:
+          raise inputmanifest.ManifestError(
+              'rendering failed; no ACLs or manifest were written: %s' % e)
+        raise
   else:
     # render all files in parallel
-    policies = DescendDirectory(base_directory, ignore_directories)
     pool = context.Pool(processes=max_renderers)
     results: List[multiprocessing.pool.AsyncResult] = []
     for pol in policies:
@@ -672,17 +863,30 @@ def Run(base_directory: str, definitions_directory: str, policy_file: str,
           pool.apply_async(
               RenderFile,
               args=(base_directory, pol, output_directory, definitions,
-                    exp_info, optimize, shade_check, write_files)))
+                    exp_info, optimize, shade_check, write_files,
+                    file_reader)))
     pool.close()
     pool.join()
 
     for result in results:
       try:
         result.get()
-      except (ACLParserError, ACLGeneratorError) as e:
+      except (ACLParserError, ACLGeneratorError,
+              inputmanifest.ManifestError) as e:
         with_errors = True
         logging.warning('\n\nerror encountered in rendering process:\n%s\n\n',
                         e)
+
+  # In manifest mode any render failure aborts the whole batch before
+  # touching disk, leaving existing ACLs and manifests untouched.
+  if manifest_mode and with_errors:
+    raise inputmanifest.ManifestError(
+        'rendering failed; no ACLs or manifest were written')
+
+  # All policies rendered and any manifest check/recording is complete: only
+  # now is it safe to write output. The manifest lands before the ACLs.
+  if write_input_manifest is not None:
+    _WriteManifest(pathlib.Path(write_input_manifest), manifest_text)
 
   # actually write files to disk
   WriteFiles(write_files)
@@ -712,10 +916,19 @@ def main(argv):
 
   context = multiprocessing.get_context()
 
-  Run(configs['base_directory'], configs['definitions_directory'],
-      configs['policy_file'], configs['output_directory'], configs['exp_info'],
-      configs['max_renderers'], configs['ignore_directories'],
-      configs['optimize'], configs['shade_check'], context)
+  try:
+    Run(configs['base_directory'], configs['definitions_directory'],
+        configs['policy_file'], configs['output_directory'],
+        configs['exp_info'], configs['max_renderers'],
+        configs['ignore_directories'], configs['optimize'],
+        configs['shade_check'], context,
+        configs['write_input_manifest'], configs['check_input_manifest'])
+  except inputmanifest.ManifestError as e:
+    # Any manifest failure aborts before output is written. Exit 1 rather than
+    # logging.fatal, which os.abort()s while the multiprocessing manager
+    # thread is still alive.
+    logging.error('input manifest error: %s', e)
+    sys.exit(1)
 
 
 def EntryPoint():
